@@ -10,7 +10,9 @@ use crate::{AaConfig, RenderParams};
 #[cfg(feature = "wgpu")]
 use crate::Scene;
 
-use vello_encoding::{Encoding, Resolver, WorkgroupSize, make_mask_lut, make_mask_lut_16};
+use vello_encoding::{
+    BufferFloor, BufferSizes, Encoding, Resolver, WorkgroupSize, make_mask_lut, make_mask_lut_16,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum AtlasProxyAction {
@@ -24,6 +26,7 @@ pub struct Render {
     fine_wg_count: Option<WorkgroupSize>,
     fine_resources: Option<FineResources>,
     mask_buf: Option<ResourceProxy>,
+    last_sizes: Option<(BufferSizes, u32)>,
 
     #[cfg(feature = "debug_layers")]
     captured_buffers: Option<CapturedBuffers>,
@@ -81,6 +84,7 @@ impl CapturedBuffers {
 }
 
 #[cfg(feature = "wgpu")]
+#[expect(dead_code, reason = "Retained for compatibility with upstream render entrypoints")]
 pub(crate) fn render_full(
     scene: &Scene,
     resolver: &mut Resolver,
@@ -92,6 +96,37 @@ pub(crate) fn render_full(
 }
 
 #[cfg(feature = "wgpu")]
+pub(crate) fn render_full_monitored(
+    scene: &Scene,
+    resolver: &mut Resolver,
+    shaders: &FullShaders,
+    image_atlas: &mut Option<ImageProxy>,
+    params: &RenderParams,
+    floor: &BufferFloor,
+    monitor_bump: bool,
+) -> (Recording, ResourceProxy, Option<(BufferProxy, BufferSizes, u32)>) {
+    let mut render = Render::new();
+    let mut recording = render.render_encoding_coarse_with_floor(
+        scene.encoding(),
+        resolver,
+        shaders,
+        image_atlas,
+        params,
+        monitor_bump,
+        floor,
+    );
+    let out_image = render.out_image();
+    let bump = monitor_bump.then(|| {
+        let proxy = render.bump_buf();
+        let (sizes, binning_cap) = render.last_sizes.take().expect("sizes populated");
+        (proxy, sizes, binning_cap)
+    });
+    render.record_fine(shaders, &mut recording);
+    (recording, out_image.into(), bump)
+}
+
+#[cfg(feature = "wgpu")]
+#[expect(dead_code, reason = "Retained for compatibility with upstream render entrypoints")]
 /// Create a single recording with both coarse and fine render stages.
 ///
 /// This function is not recommended when the scene can be complex, as it does not
@@ -123,6 +158,7 @@ impl Render {
             fine_wg_count: None,
             fine_resources: None,
             mask_buf: None,
+            last_sizes: None,
             #[cfg(feature = "debug_layers")]
             captured_buffers: None,
         }
@@ -140,6 +176,27 @@ impl Render {
         persistent_image_atlas: &mut Option<ImageProxy>,
         params: &RenderParams,
         robust: bool,
+    ) -> Recording {
+        self.render_encoding_coarse_with_floor(
+            encoding,
+            resolver,
+            shaders,
+            persistent_image_atlas,
+            params,
+            robust,
+            &BufferFloor::default(),
+        )
+    }
+
+    pub(crate) fn render_encoding_coarse_with_floor(
+        &mut self,
+        encoding: &Encoding,
+        resolver: &mut Resolver,
+        shaders: &FullShaders,
+        persistent_image_atlas: &mut Option<ImageProxy>,
+        params: &RenderParams,
+        robust: bool,
+        floor: &BufferFloor,
     ) -> Recording {
         use vello_encoding::RenderConfig;
         let mut recording = Recording::default();
@@ -201,8 +258,14 @@ impl Render {
         for image in images.images {
             recording.write_image(image_atlas, image.1, image.2, image.0.clone());
         }
-        let cpu_config =
-            RenderConfig::new(&layout, params.width, params.height, &params.base_color);
+        let cpu_config = RenderConfig::with_floor(
+            &layout,
+            params.width,
+            params.height,
+            &params.base_color,
+            Some(floor),
+        );
+        self.last_sizes = Some((cpu_config.buffer_sizes, cpu_config.gpu.binning_size));
         // HACK: The coarse workgroup counts is the number of active bins.
         if (cpu_config.workgroup_counts.coarse.0
             * cpu_config.workgroup_counts.coarse.1

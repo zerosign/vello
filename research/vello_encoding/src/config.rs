@@ -153,6 +153,18 @@ pub struct ConfigUniform {
     pub ptcl_size: u32,
 }
 
+/// Minimum element-count overrides for dynamic scratch buffer reallocation after an overflow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BufferFloor {
+    pub lines: u32,
+    pub segments: u32,
+    pub seg_counts: u32,
+    pub tiles: u32,
+    pub bin_data: u32,
+    pub blend_spill: u32,
+    pub ptcl: u32,
+}
+
 /// CPU side setup and configuration.
 #[derive(Default)]
 pub struct RenderConfig {
@@ -166,6 +178,16 @@ pub struct RenderConfig {
 
 impl RenderConfig {
     pub fn new(layout: &Layout, width: u32, height: u32, base_color: &peniko::Color) -> Self {
+        Self::with_floor(layout, width, height, base_color, None)
+    }
+
+    pub fn with_floor(
+        layout: &Layout,
+        width: u32,
+        height: u32,
+        base_color: &peniko::Color,
+        floor: Option<&BufferFloor>,
+    ) -> Self {
         let new_width = width.next_multiple_of(TILE_WIDTH);
         let new_height = height.next_multiple_of(TILE_HEIGHT);
         let width_in_tiles = new_width / TILE_WIDTH;
@@ -173,7 +195,7 @@ impl RenderConfig {
         let n_path_tags = layout.path_tags_size();
         let workgroup_counts =
             WorkgroupCounts::new(layout, width_in_tiles, height_in_tiles, n_path_tags);
-        let buffer_sizes = BufferSizes::new(layout, &workgroup_counts);
+        let buffer_sizes = BufferSizes::with_floor(layout, &workgroup_counts, floor);
         Self {
             gpu: ConfigUniform {
                 width_in_tiles,
@@ -361,6 +383,14 @@ pub struct BufferSizes {
 
 impl BufferSizes {
     pub fn new(layout: &Layout, workgroups: &WorkgroupCounts) -> Self {
+        Self::with_floor(layout, workgroups, None)
+    }
+
+    pub fn with_floor(
+        layout: &Layout,
+        workgroups: &WorkgroupCounts,
+        floor: Option<&BufferFloor>,
+    ) -> Self {
         let n_paths = layout.n_paths;
         let n_draw_objects = layout.n_draw_objects;
         let n_clips = layout.n_clips;
@@ -391,21 +421,50 @@ impl BufferSizes {
         let paths = BufferSize::new(n_paths_aligned);
         let width_in_bins = workgroups.coarse.0;
         let height_in_bins = workgroups.coarse.1;
-        let n_bins = width_in_bins * height_in_bins;
+        let n_bins = width_in_bins.saturating_mul(height_in_bins);
         let aligned_n_bins = align_up(n_bins, 256);
         let bin_headers = BufferSize::new(binning_wgs * aligned_n_bins);
 
-        // The following buffer sizes have been hand picked to accommodate the vello test scenes as
-        // well as paris-30k. These should instead get derived from the scene layout using
-        // reasonable heuristics.
-        let bin_data = BufferSize::new(1 << 18);
-        let tiles = BufferSize::new(1 << 21);
-        let lines = BufferSize::new(1 << 21);
-        let seg_counts = BufferSize::new(1 << 21);
-        let segments = BufferSize::new(1 << 21);
-        // 16 * 16 (1 << 8) is one blend spill, so this allows for 4096 spills.
-        let blend_spill = BufferSize::new(1 << 20);
-        let ptcl = BufferSize::new(1 << 23);
+        let n_tiles = workgroups.fine.0.saturating_mul(workgroups.fine.1);
+        let path_tags = layout.path_tags_size();
+        let f = floor.copied().unwrap_or_default();
+
+        // Scale Vello's compute scratch buffers to the resolved scene layout and tile count
+        // (capped at the `paris-30k` maxima unless a higher floor was measured on overflow).
+        let bin_min = layout.bin_data_start.saturating_add(4_096).max(8_192);
+        let bin_est = layout
+            .bin_data_start
+            .saturating_add(n_draw_objects.saturating_mul(n_bins))
+            .clamp(bin_min, (1 << 18).max(bin_min));
+        let bin_data = BufferSize::new(bin_est.max(layout.bin_data_start.saturating_add(f.bin_data)));
+        let tiles_est = n_draw_objects.saturating_mul(n_tiles).clamp(4_096, 1 << 21);
+        let tiles = BufferSize::new(tiles_est.max(f.tiles));
+        let line_est = path_tags
+            .saturating_mul(48)
+            .max(n_paths.saturating_mul(128));
+        let lines = BufferSize::new(line_est.clamp(16_384, 1 << 21).max(f.lines));
+        let seg_est = line_est.saturating_mul(2).max(n_tiles.saturating_mul(4));
+        let seg_counts = BufferSize::new(seg_est.clamp(16_384, 1 << 21).max(f.seg_counts));
+        let segments = BufferSize::new(seg_est.clamp(16_384, 1 << 21).max(f.segments));
+        // Blend spill is indexed only when clips are present and clip stack depth exceeds 4.
+        let blend_est = if n_clips == 0 {
+            256
+        } else {
+            n_clips
+                .saturating_mul(n_tiles.min(1024))
+                .clamp(4_096, 1 << 20)
+        };
+        let blend_spill = BufferSize::new(blend_est.max(f.blend_spill));
+        let ptcl_base = n_tiles.saturating_mul(64);
+        let ptcl_dyn = n_tiles
+            .saturating_mul(64)
+            .saturating_add(n_draw_objects.saturating_mul(256));
+        let ptcl = BufferSize::new(
+            ptcl_base
+                .saturating_add(ptcl_dyn)
+                .clamp(32_768, 1 << 23)
+                .max(f.ptcl),
+        );
         Self {
             path_reduced,
             path_reduced2,

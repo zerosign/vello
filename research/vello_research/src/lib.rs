@@ -155,12 +155,19 @@ use thiserror::Error;
 #[cfg(feature = "wgpu")]
 use debug::DebugLayers;
 #[cfg(feature = "wgpu")]
-use vello_encoding::{BumpAllocators, Resolver};
+use vello_encoding::{BufferFloor, BufferSizes, BumpAllocators, Resolver};
 #[cfg(feature = "wgpu")]
 use wgpu_engine::{ExternalResource, WgpuEngine};
 
 #[cfg(feature = "wgpu")]
-use std::{num::NonZeroUsize, sync::atomic::AtomicBool};
+use std::{
+    collections::VecDeque,
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
+};
 #[cfg(feature = "wgpu")]
 use wgpu::{Device, Queue, TextureView};
 #[cfg(all(feature = "wgpu", feature = "wgpu-profiler"))]
@@ -315,6 +322,14 @@ pub enum Error {
 )]
 pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
 
+#[cfg(feature = "wgpu")]
+struct PendingBumpSample {
+    proxy: low_level::BufferProxy,
+    sizes: BufferSizes,
+    binning_cap: u32,
+    state: Arc<AtomicU8>,
+}
+
 /// Renders a scene into a texture or surface.
 ///
 /// Currently, each renderer only supports a single surface format, if it
@@ -334,6 +349,9 @@ pub struct Renderer {
     resolver: Resolver,
     image_atlas: Option<recording::ImageProxy>,
     shaders: FullShaders,
+    buffer_floor: BufferFloor,
+    pending_bumps: VecDeque<PendingBumpSample>,
+    overflow_redraw: bool,
     #[cfg(feature = "debug_layers")]
     debug: debug::DebugRenderer,
     #[cfg(feature = "wgpu-profiler")]
@@ -450,6 +468,9 @@ impl Renderer {
             resolver: Resolver::new(),
             image_atlas: None,
             shaders,
+            buffer_floor: BufferFloor::default(),
+            pending_bumps: VecDeque::new(),
+            overflow_redraw: false,
             #[cfg(feature = "debug_layers")]
             debug,
             #[cfg(feature = "wgpu-profiler")]
@@ -473,6 +494,107 @@ impl Renderer {
     /// 2) Call `render_to_texture` directly on the [`SurfaceTexture`][wgpu::SurfaceTexture]'s texture, if
     ///    it has the right usages. This should generally be avoided, as some GPUs assume that you will not
     ///    be rendering to the surface using a compute pipeline, and optimise accordingly.
+    /// Non-blockingly harvests completed GPU `BumpAllocators` samples and raises `buffer_floor`
+    /// for any buffer that overflowed, flagging `overflow_redraw` for the caller.
+    pub fn poll_bump_overflow(&mut self, device: &Device) -> bool {
+        let _ = device.poll(wgpu::PollType::Poll);
+        while let Some(front) = self.pending_bumps.front() {
+            let status = front.state.load(Ordering::Acquire);
+            if status == 0 {
+                break;
+            }
+            let sample = self.pending_bumps.pop_front().expect("front present");
+            if status == 1
+                && let Some(buf) = self.engine.get_download(sample.proxy)
+                && let Ok(view) = buf.slice(..).get_mapped_range()
+                && view.len() >= size_of::<BumpAllocators>()
+            {
+                let bump: BumpAllocators = bytemuck::pod_read_unaligned(
+                    &view[..size_of::<BumpAllocators>()],
+                );
+                drop(view);
+                if bump.failed != 0 {
+                    let grow = |needed: u32, cur: u32, max_cap: u32| -> u32 {
+                        let next = needed.saturating_mul(2).next_power_of_two().min(max_cap);
+                        cur.max(next)
+                    };
+                    if bump.lines > sample.sizes.lines.len() || (bump.failed & 0x4) != 0 {
+                        self.buffer_floor.lines = grow(
+                            bump.lines.max(sample.sizes.lines.len()),
+                            self.buffer_floor.lines,
+                            1 << 23,
+                        );
+                    }
+                    if bump.segments > sample.sizes.segments.len() || (bump.failed & 0x10) != 0 {
+                        self.buffer_floor.segments = grow(
+                            bump.segments.max(sample.sizes.segments.len()),
+                            self.buffer_floor.segments,
+                            1 << 23,
+                        );
+                    }
+                    if bump.seg_counts > sample.sizes.seg_counts.len() || (bump.failed & 0x8) != 0 {
+                        self.buffer_floor.seg_counts = grow(
+                            bump.seg_counts.max(sample.sizes.seg_counts.len()),
+                            self.buffer_floor.seg_counts,
+                            1 << 23,
+                        );
+                    }
+                    if bump.tile > sample.sizes.tiles.len() || (bump.failed & 0x2) != 0 {
+                        self.buffer_floor.tiles = grow(
+                            bump.tile.max(sample.sizes.tiles.len()),
+                            self.buffer_floor.tiles,
+                            1 << 23,
+                        );
+                    }
+                    if bump.binning > sample.binning_cap || (bump.failed & 0x1) != 0 {
+                        self.buffer_floor.bin_data = grow(
+                            bump.binning.max(sample.binning_cap),
+                            self.buffer_floor.bin_data,
+                            1 << 20,
+                        );
+                    }
+                    if bump.blend > sample.sizes.blend_spill.len() || (bump.failed & 0x10) != 0 {
+                        self.buffer_floor.blend_spill = grow(
+                            bump.blend.max(sample.sizes.blend_spill.len()),
+                            self.buffer_floor.blend_spill,
+                            1 << 22,
+                        );
+                    }
+                    if bump.ptcl > sample.sizes.ptcl.len() || (bump.failed & 0x10) != 0 {
+                        self.buffer_floor.ptcl = grow(
+                            bump.ptcl.max(sample.sizes.ptcl.len()),
+                            self.buffer_floor.ptcl,
+                            1 << 25,
+                        );
+                    }
+                    log::warn!(
+                        "Vello bump overflow (failed={:#x}); raised floor: {:?}",
+                        bump.failed,
+                        self.buffer_floor
+                    );
+                    self.overflow_redraw = true;
+                }
+            }
+            self.engine.free_download_to_pool(sample.proxy);
+        }
+        self.overflow_redraw
+    }
+
+    /// Returns and clears whether a completed frame detected a bump overflow needing redraw.
+    pub fn take_overflow_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.overflow_redraw)
+    }
+
+    /// Drops oversized idle scratch buffers (>2 MiB) from the internal GPU pool.
+    pub fn trim_scratch_pool(&mut self) {
+        self.engine.trim_pool();
+    }
+
+    /// Returns the currently active minimum scratch buffer floor overrides.
+    pub fn active_buffer_floor(&self) -> BufferFloor {
+        self.buffer_floor
+    }
+
     pub fn render_to_texture(
         &mut self,
         device: &Device,
@@ -481,12 +603,16 @@ impl Renderer {
         texture: &TextureView,
         params: &RenderParams,
     ) -> Result<()> {
-        let (recording, target) = render::render_full(
+        self.poll_bump_overflow(device);
+        let monitor_bump = self.pending_bumps.len() < 2;
+        let (recording, target, bump_info) = render::render_full_monitored(
             scene,
             &mut self.resolver,
             &self.shaders,
             &mut self.image_atlas,
             params,
+            &self.buffer_floor,
+            monitor_bump,
         );
         let external_resources = [ExternalResource::Image(
             *target.as_image().unwrap(),
@@ -501,6 +627,21 @@ impl Renderer {
             #[cfg(feature = "wgpu-profiler")]
             &mut self.profiler,
         )?;
+        if let Some((proxy, sizes, binning_cap)) = bump_info
+            && let Some(buf) = self.engine.get_download(proxy)
+        {
+            let state = Arc::new(AtomicU8::new(0));
+            let state_cb = Arc::clone(&state);
+            buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+                state_cb.store(if res.is_ok() { 1 } else { 2 }, Ordering::Release);
+            });
+            self.pending_bumps.push_back(PendingBumpSample {
+                proxy,
+                sizes,
+                binning_cap,
+                state,
+            });
+        }
         // N.B. This is horrible; this integration of wgpu-profiler really needs some work...
         #[cfg(feature = "wgpu-profiler")]
         {
@@ -575,7 +716,7 @@ impl Renderer {
         // Create a fake, empty blob which will be used to back the returned image
         // This image data will never be read by Vello, due to being added to
         // image_overrides, below.
-        let fake_blob = peniko::Blob::new(std::sync::Arc::new(&[]));
+        let fake_blob = peniko::Blob::new(Arc::new(&[]));
 
         let image = ImageData {
             data: fake_blob,
@@ -657,7 +798,7 @@ impl Renderer {
     ) -> Result<Option<BumpAllocators>> {
         if cfg!(not(feature = "debug_layers")) && !debug_layers.is_empty() {
             static HAS_WARNED: AtomicBool = AtomicBool::new(false);
-            if !HAS_WARNED.swap(true, std::sync::atomic::Ordering::Release) {
+            if !HAS_WARNED.swap(true, Ordering::Release) {
                 log::warn!(
                     "Requested debug layers {debug_layers:?} but `debug_layers` feature is not enabled"
                 );

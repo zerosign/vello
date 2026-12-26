@@ -121,6 +121,8 @@ struct BufferProperties {
 #[derive(Default)]
 struct ResourcePool {
     bufs: HashMap<BufferProperties, Vec<Buffer>>,
+    /// Consecutive frames each `(name, usage)` saw demand < 1/4 of a pooled buffer > 4 MiB.
+    oversized_streak: HashMap<(&'static str, BufferUsages), u32>,
 }
 
 /// The transient bind map contains short-lifetime resources.
@@ -789,12 +791,7 @@ impl WgpuEngine {
             if let Some(buf) = self.bind_map.buf_map.remove(&id)
                 && let MaterializedBuffer::Gpu(gpu_buf) = buf.buffer
             {
-                let props = BufferProperties {
-                    size: gpu_buf.size(),
-                    usages: gpu_buf.usage(),
-                    name: buf.label,
-                };
-                self.pool.bufs.entry(props).or_default().push(gpu_buf);
+                self.pool.put_buf(gpu_buf, buf.label);
             }
         }
         for id in free_images {
@@ -812,6 +809,19 @@ impl WgpuEngine {
 
     pub fn free_download(&mut self, buf: BufferProxy) {
         self.downloads.remove(&buf.id);
+    }
+
+    pub fn free_download_to_pool(&mut self, buf: BufferProxy) {
+        if let Some(gpu_buf) = self.downloads.remove(&buf.id) {
+            gpu_buf.unmap();
+            self.pool.put_buf(gpu_buf, "download");
+        }
+    }
+
+    pub(crate) fn trim_pool(&mut self) {
+        const KEEP_SMALL_BYTES: u64 = 2 * 1024 * 1024;
+        self.pool.bufs.retain(|k, _| k.size <= KEEP_SMALL_BYTES);
+        self.pool.oversized_streak.clear();
     }
 
     fn create_bind_group_layout_entries(
@@ -1010,6 +1020,9 @@ impl ResourcePool {
         usage: BufferUsages,
         device: &Device,
     ) -> Buffer {
+        const SHRINK_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+        const SHRINK_HYSTERESIS_FRAMES: u32 = 120;
+
         let rounded_size = Self::size_class(size, SIZE_CLASS_BITS);
         let props = BufferProperties {
             size: rounded_size,
@@ -1019,7 +1032,46 @@ impl ResourcePool {
         if let Some(buf_vec) = self.bufs.get_mut(&props)
             && let Some(buf) = buf_vec.pop()
         {
+            self.oversized_streak.remove(&(name, usage));
             return buf;
+        }
+        // Reuse the smallest pooled buffer >= `rounded_size` for `(name, usage)` so alternating
+        // between a small cropped doc scene and a larger HUD scene shares one buffer with zero churn,
+        // decaying oversized peak buffers back down after sustained low demand.
+        let best_key = self
+            .bufs
+            .iter()
+            .filter(|(k, v)| !v.is_empty() && k.name == name && k.usages == usage && k.size >= rounded_size)
+            .min_by_key(|(k, _)| k.size)
+            .map(|(k, _)| BufferProperties {
+                size: k.size,
+                usages: k.usages,
+                name: k.name,
+            });
+        if let Some(key) = best_key {
+            if key.size > rounded_size.saturating_mul(4) && key.size > SHRINK_THRESHOLD_BYTES {
+                let streak = self.oversized_streak.entry((name, usage)).or_insert(0);
+                *streak += 1;
+                if *streak >= SHRINK_HYSTERESIS_FRAMES {
+                    self.oversized_streak.remove(&(name, usage));
+                    self.bufs.remove(&key);
+                    return device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(name),
+                        size: rounded_size,
+                        usage,
+                        mapped_at_creation: false,
+                    });
+                }
+            } else {
+                self.oversized_streak.remove(&(name, usage));
+            }
+            if let Some(buf_vec) = self.bufs.get_mut(&key)
+                && let Some(buf) = buf_vec.pop()
+            {
+                return buf;
+            }
+        } else {
+            self.oversized_streak.remove(&(name, usage));
         }
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(name),
@@ -1027,6 +1079,19 @@ impl ResourcePool {
             usage,
             mapped_at_creation: false,
         })
+    }
+
+    /// Returns a buffer to the pool, evicting strictly smaller superseded buckets for the
+    /// same `(name, usage)` so growth across edits/resizes does not hoard stale buckets.
+    fn put_buf(&mut self, gpu_buf: Buffer, name: &'static str) {
+        let size = gpu_buf.size();
+        let usages = gpu_buf.usage();
+        self.bufs
+            .retain(|k, v| !(k.name == name && k.usages == usages && k.size < size && !v.is_empty()));
+        self.bufs
+            .entry(BufferProperties { size, usages, name })
+            .or_default()
+            .push(gpu_buf);
     }
 
     /// Quantize a size up to the nearest size class.
